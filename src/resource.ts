@@ -37,6 +37,10 @@ export interface AAuthResourceMeta {
   jwks_uri?: string
   interaction_endpoint?: string
   connection?: ConnectionMetadata
+  // Top-level copy of `connection.account_description` (account
+  // authorization, 2026-12-14): present when accounts at this resource are
+  // nameable, absent for opaque ones.
+  account_description?: string
   documentation_uri?: string
 }
 
@@ -538,6 +542,7 @@ export function toL1Entry(r: FetchedResource, now = Date.now()): L1Entry {
     // related could work until this line.
     ...(typeof r.meta.interaction_endpoint === 'string' ? { interaction_endpoint: r.meta.interaction_endpoint } : {}),
     ...(r.meta.connection && typeof r.meta.connection.endpoint === 'string' ? { connection: r.meta.connection } : {}),
+    ...(typeof r.meta.account_description === 'string' && r.meta.account_description ? { account_description: r.meta.account_description } : {}),
     ...(documentationUri(r.meta.documentation_uri, r.origin) ? { documentation_uri: r.meta.documentation_uri } : {}),
     picked_vocabs: r.pickedVocabs.map((v) => ({ vocabUri: v.vocabUri, docUrl: v.docUrl })),
     added: new Date(now).toISOString(),

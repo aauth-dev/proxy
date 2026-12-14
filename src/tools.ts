@@ -54,7 +54,7 @@ import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
 import { planAccessMode } from './access-mode.js'
 import type { AgentSetup } from './access-mode.js'
-import { adoptSettled, connectAtResource, deleteAtAdmin, disconnectAll, forgetTokens, invokeAtResource, listConnections, listTokens, pollConnection } from './agent.js'
+import { adoptAccountConnect, adoptSettled, connectAtResource, deleteAtAdmin, disconnectAll, forgetTokens, invokeAtResource, listConnections, listTokens, pollConnection, usesAccountAuthorization } from './agent.js'
 import type { ConnectOutcome, Interaction, InvokeResult, ProxyConfig } from './agent.js'
 import { canonicalizeHost } from './host.js'
 import { agentTokenPs } from './jwt.js'
@@ -75,6 +75,7 @@ import {
 } from './resource.js'
 import type { DocCache } from './resource.js'
 import type { ScopePolicy } from './scope.js'
+import { accountDescriptionOf } from './store.js'
 import type { L1Entry, L1Store } from './store.js'
 import { isLive, operationName } from './tokens.js'
 import type { TokenRecord, TokenStore } from './tokens.js'
@@ -538,7 +539,7 @@ export async function buildProxyTools(server: McpServer, deps: ProxyDeps): Promi
     const b = body as { error?: unknown; account_description?: unknown } | undefined
     if (!b || typeof b !== 'object' || b.error !== 'account_required') return undefined
     if (typeof b.account_description === 'string') return b.account_description
-    return e.connection?.account_description
+    return accountDescriptionOf(e)
   }
 
   // Re-read this person's connections from the resource and cache them on L1.
@@ -965,9 +966,16 @@ export async function buildProxyTools(server: McpServer, deps: ProxyDeps): Promi
             await inflight.clear(host)
             await deps.authPending?.resolve(host)
             await markDone(host, item)
+            let account = (flight?.account ?? outcome.account) as string | undefined
+            // Account authorization: the PS settles the pending with the auth
+            // token for the account the person connected — keep it, so the
+            // first invoke presents it instead of asking again.
+            if (usesAccountAuthorization(entry) && outcome.body !== undefined) {
+              const kept = await adoptAccountConnect(cfg, entry, outcome, account).catch(() => ({ account: undefined }))
+              account ??= kept.account
+            }
             const refreshed = await refreshConnections(cfg, entry)
             row.outcome = 'connected'
-            const account = (flight?.account ?? outcome.account) as string | undefined
             if (account) row.account = account
             row.connections = refreshed.connections ?? []
             return
@@ -1237,9 +1245,10 @@ export async function buildProxyTools(server: McpServer, deps: ProxyDeps): Promi
         // the resource can only refuse. The registry copy of
         // account_description can lag the resource's (2026-09-28: 13 Google
         // items sent without one, all refused with account_required).
-        if (!item.account && entry.connection.account_description) {
+        const accountDescription = accountDescriptionOf(entry)
+        if (!item.account && accountDescription) {
           row.outcome = 'account_required'
-          row.account_description = entry.connection.account_description
+          row.account_description = accountDescription
           continue
         }
 
@@ -1476,7 +1485,7 @@ export async function buildProxyTools(server: McpServer, deps: ProxyDeps): Promi
               ? {
                   connection: {
                     ...(fresh.connection.upstream_name ? { upstream_name: fresh.connection.upstream_name } : {}),
-                    ...(fresh.connection.account_description ? { account_description: fresh.connection.account_description } : {}),
+                    ...(accountDescriptionOf(fresh) ? { account_description: accountDescriptionOf(fresh) } : {}),
                   },
                   connections: fresh.connections ?? [],
                 }

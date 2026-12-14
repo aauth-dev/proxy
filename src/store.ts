@@ -49,7 +49,20 @@ export interface ConnectionMetadata {
   account_description?: string
 }
 
-/** One row of `GET {connection.endpoint}` — what the resource believes it holds. */
+/**
+ * What a connect must name: the resource's `account_description`, top-level or
+ * on its `connection` object. Undefined for a resource whose accounts are opaque
+ * (the person picks one in the upstream's own UI).
+ */
+export function accountDescriptionOf(entry: Pick<L1Entry, 'account_description' | 'connection'>): string | undefined {
+  return entry.account_description ?? entry.connection?.account_description
+}
+
+/**
+ * One row of `GET {authorization_endpoint}` (`accounts[]`, its `scope` split)
+ * or of the older `GET {connection.endpoint}` — what the resource believes it
+ * holds.
+ */
 export interface ConnectionRow {
   account: string
   account_label?: string
@@ -72,7 +85,14 @@ export interface L1Entry {
   // carries only a code.
   interaction_endpoint?: string
   // The whole `connection` object, when the resource publishes one (N1).
+  // Its presence also means the resource takes account authorization when it
+  // publishes an authorization_endpoint (agent.ts usesAccountAuthorization).
   connection?: ConnectionMetadata
+  // The resource's top-level `account_description` (account authorization,
+  // 2026-12-14): accounts are nameable and an authorization request MUST name
+  // one. Same value as `connection.account_description`, which older resources
+  // publish alone (accountDescriptionOf reads either).
+  account_description?: string
   // The resource's `documentation_uri` (protocol §Resource Metadata). When it
   // serves text or markdown, get_operation_schemas returns it as `context`
   // (resource.ts loadResourceContext).

@@ -27,6 +27,7 @@ import { listOperationsForResource, routeOperation } from './resource.js'
 import type { RoutedOperation } from './resource.js'
 import { minimalScope } from './scope.js'
 import type { ScopePolicy } from './scope.js'
+import { accountDescriptionOf } from './store.js'
 import type { ConnectionRow, L1Entry } from './store.js'
 import {
   authTokenRecord,
@@ -38,6 +39,7 @@ import {
   jtiOf,
   wasInUse,
   operationName,
+  tokenKeyOf,
   uniqueOperations,
 } from './tokens.js'
 import type { TokenKey, TokenRecord, TokenStore } from './tokens.js'
@@ -784,6 +786,8 @@ async function exchangeAtPSAndWait(cfg: ProxyConfig, ps: PSMetadata, resourceTok
 
 // ── Authorize-first ──
 
+type AuthorizeOutcome = { kind: 'resourceToken'; resourceToken: string } | { kind: 'result'; status: number; body: unknown; requirement?: string }
+
 /**
  * POST the resource's authorization endpoint, declaring the operations the
  * token should grant, and take back a resource token. The request MUST present a person token via
@@ -797,22 +801,32 @@ async function authorizeAtResource(
   vocabulary: string,
   operations: Array<Record<string, string>>,
   account?: string,
-): Promise<{ kind: 'resourceToken'; resourceToken: string } | { kind: 'result'; status: number; body: unknown; requirement?: string }> {
+): Promise<AuthorizeOutcome> {
+  return postAuthorization(cfg, endpoint, personToken, {
+    r3_operations: {
+      vocabulary,
+      // Bare identifiers, scoped to the one discovery endpoint the resource
+      // advertises for this vocabulary (R3 -02 §Operation Identifier Scope),
+      // in the vocabulary's own entry shape: `{ operationId }` for OpenAPI,
+      // `{ tool }` for MCP.
+      operations,
+    },
+    // N2: bind the authorization to one of the person's connected accounts.
+    ...(account ? { account } : {}),
+  })
+}
+
+/** The POST itself, with the person token, for any request body: R3 operations or an account. */
+async function postAuthorization(
+  cfg: ProxyConfig,
+  endpoint: string,
+  personToken: string,
+  body: Record<string, unknown>,
+): Promise<AuthorizeOutcome> {
   const res = await signWith(cfg, { kind: 'person', jwt: personToken })(endpoint, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      r3_operations: {
-        vocabulary,
-        // Bare identifiers, scoped to the one discovery endpoint the resource
-        // advertises for this vocabulary (R3 -02 §Operation Identifier Scope),
-        // in the vocabulary's own entry shape: `{ operationId }` for OpenAPI,
-        // `{ tool }` for MCP.
-        operations,
-      },
-      // N2: bind the authorization to one of the person's connected accounts.
-      ...(account ? { account } : {}),
-    }),
+    body: JSON.stringify(body),
   })
   if (!res.ok) {
     // What the resource asks for instead, when it says: `person-token` means
@@ -1081,6 +1095,321 @@ async function dropPresented(cfg: ProxyConfig, key: TokenKey, value: string, rea
   cfg.log?.('token.drop', { ...tokenLogFields(key), reason, ...(cur.jti ? { jti: cur.jti } : {}) })
 }
 
+// ── Account authorization (2026-12-14) ──
+//
+// A resource that publishes `connection` fronts an upstream (Google, Slack, …)
+// whose scopes the person consents to at the upstream, during the resource's
+// own interaction, and the upstream enforces. What the person authorizes at the
+// PS is this agent acting for ONE ACCOUNT at the resource; the PS asks once per
+// (agent, resource, account) and remembers. So no R3 operations are declared
+// and no scopes are consented at the PS: the agent asks with
+// `POST authorization_endpoint { account?, scope? }`, takes the resource token
+// to the PS, and holds the auth token it gets per (resource, account, mission).
+// Every call presents it. A call the resource cannot serve on it (no upstream
+// token, re-auth, a scope not held) draws a 401 `requirement=auth-token` with a
+// fresh account resource token, which goes to the PS the same way; per-call
+// challenges (irreversible operations) are unchanged. A resource that publishes
+// no `connection` keeps the R3 path above, and the ScopePolicy is not consulted
+// here: there are no operations to declare.
+
+/** Whether `l1` takes account authorization: it publishes `connection` and an authorization endpoint. */
+export function usesAccountAuthorization(l1: L1Entry): boolean {
+  return !!l1.connection && !!l1.authorization_endpoint
+}
+
+const accountKey = (resource: string, account: string | undefined, missionS256: string | undefined): TokenKey => ({
+  kind: 'auth',
+  resource,
+  ...(account ? { account } : {}),
+  ...(missionS256 ? { mission_s256: missionS256 } : {}),
+})
+
+function claimsOf(jwt: string): Record<string, unknown> | undefined {
+  try {
+    return decodeJwtPayload(jwt)
+  } catch {
+    return undefined
+  }
+}
+
+// The account a token names: the plain string, or the `id` of `{ id, label }`.
+function accountClaim(v: unknown): string | undefined {
+  if (typeof v === 'string') return v || undefined
+  const id = v && typeof v === 'object' ? (v as { id?: unknown }).id : undefined
+  return typeof id === 'string' && id ? id : undefined
+}
+
+// A per-call proposal's resource token carries an R3 reference; an account
+// resource token never does. Undefined when the token cannot be read.
+function isProposalToken(resourceToken: string): boolean | undefined {
+  const claims = claimsOf(resourceToken)
+  return claims ? typeof claims.r3_uri === 'string' : undefined
+}
+
+// Whether a resource token names, as `presented_jti` (or its pre-rename alias
+// `person_token_jti`), a token other than `presented`. On an account challenge
+// that means the resource did not take the account token at all (expired by
+// its clock, revoked) and named the person token it last verified instead: the
+// PS would refuse it with the account token as `presented_token`. False when
+// the resource token names nothing or cannot be read.
+function namesAnotherToken(resourceToken: string, presented: string | undefined): boolean {
+  const claims = claimsOf(resourceToken)
+  const named = claims?.presented_jti ?? claims?.person_token_jti
+  if (typeof named !== 'string' || !named) return false
+  return named !== (presented ? jtiOf(presented) : undefined)
+}
+
+// A held record that is an account token: no R3 grant. (An R3 grant held for
+// the same key by an older build is not presented on this path.)
+const isAccountRecord = (rec: TokenRecord): boolean => !rec.granted
+
+/**
+ * Hold an account auth token for its (resource, account, mission). The account
+ * is the token's own `account` claim, else the one asked for. Not held: a token
+ * for another account than the one asked for, a per-call token (`r3_s256`), one
+ * under another mission, or one with no `exp`. Answers the account the token is
+ * for, and the record when it was held.
+ */
+export async function holdAccountToken(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  jwt: string,
+  opts: { account?: string; missionS256?: string; presented?: string; reason: string },
+): Promise<{ account?: string; record?: TokenRecord }> {
+  const claims = claimsOf(jwt)
+  const claimed = claims ? accountClaim(claims.account) : undefined
+  const account = claimed ?? opts.account
+  const out = account ? { account } : {}
+  if (!claims) return out
+  if (claimed && opts.account && claimed !== opts.account) return out
+  if (claims.r3_s256 !== undefined) return out
+  if (typeof claims.mission_s256 === 'string' && claims.mission_s256 !== opts.missionS256) return out
+  const record = await adoptAuthToken(cfg, accountKey(l1.issuer, account, opts.missionS256), jwt, opts.reason, opts.presented)
+  return record ? { ...out, record } : out
+}
+
+/**
+ * Keep what a settled connect delivered (connect_resources): the person or
+ * session token as `adoptSettled` does, and the account auth token the PS
+ * issued on approval, held for the account it names. Answers that account.
+ */
+export async function adoptAccountConnect(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  settled: { body?: unknown; access?: string },
+  account?: string,
+): Promise<{ account?: string }> {
+  const { authToken } = await adoptSettled(cfg, l1, settled)
+  if (!authToken) return account ? { account } : {}
+  const kept = await holdAccountToken(cfg, l1, authToken, { ...(account ? { account } : {}), missionS256: cfg.missionS256, reason: 'connect' })
+  return kept.account ? { account: kept.account } : {}
+}
+
+// Every live account token held at this resource under this mission.
+async function heldAccountTokens(cfg: ProxyConfig, resource: string, missionS256: string | undefined): Promise<TokenRecord[]> {
+  const out: TokenRecord[] = []
+  for (const rec of await tokenStore(cfg).list()) {
+    if (rec.kind !== 'auth' || rec.resource !== resource || !rec.account) continue
+    if ((rec.mission_s256 ?? undefined) !== (missionS256 ?? undefined)) continue
+    const live = await liveToken(cfg, tokenKeyOf(rec))
+    if (live && isAccountRecord(live)) out.push(live)
+  }
+  return out
+}
+
+type AccountAuthorization =
+  | { kind: 'resourceToken'; resourceToken: string; personToken: string }
+  | { kind: 'interaction'; interaction: Interaction }
+  | { kind: 'pending'; pollUrl: string }
+  | { kind: 'result'; status: number; body: unknown }
+
+/**
+ * `POST authorization_endpoint { account?, scope? }` with a person token, and
+ * take back the account resource token. A person token the resource refuses
+ * (`requirement=person-token`) is replaced once, as on the R3 path.
+ */
+async function authorizeAccount(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  ps: PSMetadata,
+  missionS256: string | undefined,
+  request: { account?: string; scope?: string },
+  personToken?: string,
+): Promise<AccountAuthorization> {
+  const endpoint = l1.authorization_endpoint!
+  const body = {
+    ...(request.account ? { account: request.account } : {}),
+    ...(request.scope ? { scope: request.scope } : {}),
+  }
+  let pt = personToken
+  if (!pt) {
+    const got = await obtainPersonToken(cfg, ps, l1.issuer, missionS256)
+    if (got.kind !== 'token') return got
+    pt = got.personToken
+  }
+  let authz = await postAuthorization(cfg, endpoint, pt, body)
+  if (authz.kind === 'result' && authz.requirement === 'person-token') {
+    await dropPresented(cfg, personKey(l1.issuer, missionS256), pt, 'refused')
+    const again = await obtainPersonToken(cfg, ps, l1.issuer, missionS256)
+    if (again.kind !== 'token') return again
+    pt = again.personToken
+    authz = await postAuthorization(cfg, endpoint, pt, body)
+  }
+  if (authz.kind !== 'resourceToken') return { kind: 'result', status: authz.status, body: authz.body }
+  return { kind: 'resourceToken', resourceToken: authz.resourceToken, personToken: pt }
+}
+
+// `accounts[]` of `GET authorization_endpoint`, as connection rows.
+function accountRows(v: unknown): ConnectionRow[] {
+  if (!Array.isArray(v)) return []
+  return v.flatMap((a): ConnectionRow[] => {
+    if (!a || typeof a !== 'object') return []
+    const { account, label, scope } = a as { account?: unknown; label?: unknown; scope?: unknown }
+    if (typeof account !== 'string' || !account) return []
+    return [{
+      account,
+      ...(typeof label === 'string' && label ? { account_label: label } : {}),
+      scopes: typeof scope === 'string' ? scope.split(/\s+/).filter(Boolean) : [],
+    }]
+  })
+}
+
+type AccountListing = { kind: 'rows'; rows: ConnectionRow[]; legacy: boolean } | { kind: 'error'; status: number; body: unknown }
+
+/**
+ * The person's accounts at the resource: `GET authorization_endpoint`, or
+ * `GET {connection.endpoint}` from a resource that does not answer it (404 /
+ * 405) or that publishes no authorization endpoint. `legacy` says which.
+ */
+async function listAccountsWith(cfg: ProxyConfig, l1: L1Entry, personToken: string): Promise<AccountListing> {
+  const sign = signWith(cfg, { kind: 'person', jwt: personToken })
+  if (usesAccountAuthorization(l1)) {
+    const res = await sign(l1.authorization_endpoint!, { method: 'GET' })
+    if (res.ok) {
+      const body = (await safeBody(res)) as { accounts?: unknown } | undefined
+      return { kind: 'rows', rows: accountRows(body && typeof body === 'object' ? body.accounts : undefined), legacy: false }
+    }
+    if (res.status !== 404 && res.status !== 405) return { kind: 'error', status: res.status, body: await safeBody(res) }
+  }
+  const res = await sign(l1.connection!.endpoint, { method: 'GET' })
+  if (!res.ok) return { kind: 'error', status: res.status, body: await safeBody(res) }
+  const body = (await res.json()) as { connections?: ConnectionRow[] }
+  return { kind: 'rows', rows: Array.isArray(body.connections) ? body.connections : [], legacy: true }
+}
+
+type AccountOpened = { kind: 'cred'; cred: Credential; held?: TokenRecord; key: TokenKey } | Exclude<InvokeResult, { kind: 'skipped' }>
+
+/**
+ * The opening credential at an account-authorization resource: the account
+ * token held for (resource, account, mission), obtained first when there is
+ * none. With no account named, the one account this agent holds a token for
+ * here; else the one account the person has connected (`GET
+ * authorization_endpoint`). With two or more connected and none named, the
+ * call answers `account_required` naming them, as the resource does.
+ */
+async function openWithAccountToken(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  missionS256: string | undefined,
+  account: string | undefined,
+  needPS: () => Promise<PSMetadata>,
+): Promise<AccountOpened> {
+  const present = (rec: TokenRecord): AccountOpened => {
+    cfg.log?.('token.hit', { kind: 'auth', resource: l1.issuer, ...(rec.jti ? { jti: rec.jti } : {}) })
+    return { kind: 'cred', cred: { kind: 'auth', jwt: rec.value }, held: rec, key: tokenKeyOf(rec) }
+  }
+  const heldFor = async (a: string | undefined): Promise<TokenRecord | undefined> => {
+    const rec = await liveToken(cfg, accountKey(l1.issuer, a, missionS256))
+    return rec && isAccountRecord(rec) ? rec : undefined
+  }
+
+  let named = account
+  if (named) {
+    const held = await heldFor(named)
+    if (held) return present(held)
+  } else {
+    const held = await heldAccountTokens(cfg, l1.issuer, missionS256)
+    if (held.length === 1) return present(held[0]!)
+  }
+
+  const ps = await needPS()
+  const pt = await obtainPersonToken(cfg, ps, l1.issuer, missionS256)
+  if (pt.kind !== 'token') return pt
+
+  if (!named) {
+    const listed = await listAccountsWith(cfg, l1, pt.personToken).catch(() => undefined)
+    if (listed?.kind === 'rows' && listed.rows.length > 1) {
+      return {
+        kind: 'result',
+        status: 400,
+        body: { error: 'account_required', accounts: listed.rows.map((r) => r.account), detail: 'pass `account` set to one of the listed accounts' },
+      }
+    }
+    if (listed?.kind === 'rows' && listed.rows.length === 1) {
+      named = listed.rows[0]!.account
+      const held = await heldFor(named)
+      if (held) return present(held)
+    }
+  }
+
+  const key = accountKey(l1.issuer, named, missionS256)
+  const lease = await tokenStore(cfg).acquire?.(key)
+  try {
+    // Another call may have obtained it while this one waited.
+    const current = await heldFor(named)
+    if (current) return present(current)
+    const authz = await authorizeAccount(cfg, l1, ps, missionS256, named ? { account: named } : {}, pt.personToken)
+    if (authz.kind !== 'resourceToken') return authz
+    const ex = await exchangeAtPSAndWait(cfg, ps, authz.resourceToken, authz.personToken)
+    if (ex.kind !== 'token') return ex
+    const kept = await holdAccountToken(cfg, l1, ex.authToken, { ...(named ? { account: named } : {}), missionS256, presented: authz.personToken, reason: 'initial' })
+    return {
+      kind: 'cred',
+      cred: { kind: 'auth', jwt: ex.authToken },
+      ...(kept.record ? { held: kept.record } : {}),
+      key: kept.record ? tokenKeyOf(kept.record) : accountKey(l1.issuer, kept.account ?? named, missionS256),
+    }
+  } finally {
+    await releaseLease(cfg, key, lease)
+  }
+}
+
+// The resource answered the account token with `requirement=auth-token` and an
+// account resource token (its vend needed the person: no upstream token,
+// re-auth, a scope not held). It goes to the PS with the account token as
+// `presented_token`, and the token the PS issues takes the held one's place.
+// Serialized per key, so concurrent calls presenting the same token take it to
+// the PS once.
+async function accountStepUp(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  key: TokenKey,
+  resourceToken: string,
+  presented: string | undefined,
+  missionS256: string | undefined,
+  needPS: () => Promise<PSMetadata>,
+): Promise<AccountOpened> {
+  const lease = await tokenStore(cfg).acquire?.(key)
+  try {
+    const current = await liveToken(cfg, key)
+    if (current && current.value !== presented && isAccountRecord(current)) {
+      cfg.log?.('token.hit', { kind: 'auth', resource: l1.issuer, ...(current.jti ? { jti: current.jti } : {}) })
+      return { kind: 'cred', cred: { kind: 'auth', jwt: current.value }, held: current, key }
+    }
+    const ex = await exchangeAtPSAndWait(cfg, await needPS(), resourceToken, presented)
+    if (ex.kind !== 'token') return ex
+    const kept = await holdAccountToken(cfg, l1, ex.authToken, {
+      ...(key.account ? { account: key.account } : {}),
+      missionS256,
+      ...(presented ? { presented } : {}),
+      reason: 'step-up',
+    })
+    return { kind: 'cred', cred: { kind: 'auth', jwt: ex.authToken }, ...(kept.record ? { held: kept.record } : {}), key: kept.record ? tokenKeyOf(kept.record) : key }
+  } finally {
+    await releaseLease(cfg, key, lease)
+  }
+}
+
 // ── invoke ──
 
 const MAX_ROUNDS = 6
@@ -1135,8 +1464,10 @@ export async function invokeAtResource(
     return ps
   }
 
-  // The one auth token held for this resource, account and mission.
-  const authKey: TokenKey = {
+  // The one auth token held for this resource, account and mission. At an
+  // account-authorization resource the account may be learned only from the
+  // token itself (an opaque resource, none named), so the key can move to it.
+  let authKey: TokenKey = {
     kind: 'auth',
     resource: l1.issuer,
     ...(opts.account ? { account: opts.account } : {}),
@@ -1164,7 +1495,28 @@ export async function invokeAtResource(
   // the auth-token path whenever the caller named one.
   const mode = accessPlan.kind === 'satisfiable' && accessPlan.mode === 'person-token' && opts.account ? 'auth-token' : accessPlan.kind === 'satisfiable' ? accessPlan.mode : undefined
 
-  if (opts.authToken) {
+  // Account authorization (2026-12-14): at a resource that publishes
+  // `connection`, every operation that needs the person — reads, escalations
+  // and per-call writes alike, and one that declares nothing — opens with the
+  // account token. No R3 operations are declared; a per-call operation still
+  // draws its proposal challenge on top of it.
+  const accountMode =
+    usesAccountAuthorization(l1) &&
+    (accessPlan.kind === 'satisfiable'
+      ? accessPlan.mode === 'person-token' || accessPlan.mode === 'auth-token' || accessPlan.mode === 'per-call'
+      : agentTokenPs(cfg.agentToken) !== undefined)
+
+  if (opts.authToken && accountMode) {
+    // A settled pending delivered it. Held when it is an account token for
+    // the account this call names (or for whichever account it names, when
+    // the call names none); a per-call token is presented once.
+    cred = { kind: 'auth', jwt: opts.authToken }
+    const kept = await holdAccountToken(cfg, l1, opts.authToken, { ...(opts.account ? { account: opts.account } : {}), missionS256, reason: 'settled' })
+    if (kept.record) {
+      held = kept.record
+      authKey = tokenKeyOf(kept.record)
+    }
+  } else if (opts.authToken) {
     // A settled pending delivered the token a previous call went to get. The
     // pending is tracked per host, so it may have been for another account,
     // another operation, or one call's per-call approval: present it for this
@@ -1180,6 +1532,12 @@ export async function invokeAtResource(
         held = rec
       }
     }
+  } else if (accountMode) {
+    const opened = await openWithAccountToken(cfg, l1, missionS256, opts.account, needPS)
+    if (opened.kind !== 'cred') return opened
+    cred = opened.cred
+    held = opened.held
+    authKey = opened.key
   } else if (accessPlan.kind === 'satisfiable') {
     switch (mode) {
       case 'agent-token':
@@ -1236,12 +1594,24 @@ export async function invokeAtResource(
     }
 
     const presentedHeld = held !== undefined && cred.kind === 'auth' && cred.jwt === held.value ? held : undefined
-    if (presentedHeld) await noteUse(cfg, authKey, presentedHeld, res)
+    if (presentedHeld) await noteUse(cfg, tokenKeyOf(presentedHeld), presentedHeld, res)
 
     const req = parseRequirement(res.headers.get('aauth-requirement'))
     if (!req) return { kind: 'result', status: res.status, body: await safeBody(res), ...withBudget(res) }
 
-    const marker = `${req.requirement}:${cred.kind}`
+    // At an account-authorization resource an auth-token challenge is one of
+    // three things, told apart by the resource token: a per-call proposal (it
+    // carries an R3 reference), presented once; an account resource token that
+    // names the account token presented, which renews it; or one that names
+    // another token — the person token the resource last verified, because the
+    // account token itself is dead to it — on which the account is authorized
+    // again from the person token. Each may come once.
+    const accountChallenge = accountMode && req.requirement === 'auth-token' && req.resourceToken !== undefined
+    const proposal = accountChallenge ? (isProposalToken(req.resourceToken!) ?? perCall) : perCall
+    const reauthorize = accountChallenge && !proposal && namesAnotherToken(req.resourceToken!, cred.kind === 'auth' || cred.kind === 'person' ? cred.jwt : undefined)
+    const marker = accountChallenge
+      ? `auth-token:${proposal ? 'proposal' : reauthorize ? 'reauthorize' : 'account'}`
+      : `${req.requirement}:${cred.kind}`
     if (satisfied.has(marker)) {
       // Same requirement, same credential kind, second time — e.g. the budget of
       // the auth token we just re-acquired is exhausted again. Stop and surface
@@ -1265,10 +1635,20 @@ export async function invokeAtResource(
         // refuses this way is dead to it (expired, revoked); a person token it
         // refuses is replaced rather than presented again.
         if (presentedHeld) {
-          await dropPresented(cfg, authKey, presentedHeld.value, 'refused')
+          await dropPresented(cfg, tokenKeyOf(presentedHeld), presentedHeld.value, 'refused')
           held = undefined
         }
         if (cred.kind === 'person') await dropPresented(cfg, personKey(l1.issuer, missionS256), cred.jwt, 'refused')
+        if (accountMode) {
+          // Not a person token on the API: obtain the account token again
+          // (a refused person token is replaced on the way).
+          const opened = await openWithAccountToken(cfg, l1, missionS256, authKey.account ?? opts.account, needPS)
+          if (opened.kind !== 'cred') return opened
+          cred = opened.cred
+          held = opened.held
+          authKey = opened.key
+          continue
+        }
         const pt = await obtainPersonToken(cfg, await needPS(), l1.issuer, missionS256)
         if (pt.kind !== 'token') return pt
         cred = { kind: 'person', jwt: pt.personToken }
@@ -1289,11 +1669,32 @@ export async function invokeAtResource(
         // The credential that drew the challenge is what the resource copied
         // out of; the PS checks the exchange against it.
         const presented = cred.kind === 'person' || cred.kind === 'auth' ? cred.jwt : undefined
-        if (perCall) {
+        if (proposal) {
           // Good for this one call: never held.
           const ex = await exchangeAtPSAndWait(cfg, await needPS(), req.resourceToken, presented)
           if (ex.kind !== 'token') return ex
           cred = { kind: 'auth', jwt: ex.authToken }
+          continue
+        }
+        if (accountMode && reauthorize) {
+          // The resource named another token than the one presented: the
+          // account token is dead to it. Drop it, and authorize the account
+          // again from the person token — the person-token refusal path.
+          if (cred.kind === 'auth') await dropPresented(cfg, presentedHeld ? tokenKeyOf(presentedHeld) : authKey, cred.jwt, 'refused')
+          held = undefined
+          const opened = await openWithAccountToken(cfg, l1, missionS256, authKey.account ?? opts.account, needPS)
+          if (opened.kind !== 'cred') return opened
+          cred = opened.cred
+          held = opened.held
+          authKey = opened.key
+          continue
+        }
+        if (accountMode) {
+          const renewed = await accountStepUp(cfg, l1, authKey, req.resourceToken, presented, missionS256, needPS)
+          if (renewed.kind !== 'cred') return renewed
+          cred = renewed.cred
+          held = renewed.held
+          authKey = renewed.key
           continue
         }
         const stepped = await stepUp(cfg, authKey, route, operationId, req, presented, presentedHeld, needPS)
@@ -1384,6 +1785,11 @@ export async function deleteAtAdmin(cfg: ProxyConfig, l1: L1Entry, path: string)
 
 // ── Connections (ONBOARDING-PLAN.md §3.0, N3–N6) ──
 //
+// At an account-authorization resource (connection + authorization_endpoint,
+// 2026-12-14) connect, list and delete go to the authorization endpoint and
+// the connect ends holding an auth token (`connectAccount`); what follows is
+// the collection path every other `connection` resource keeps.
+//
 // The link ceremony. Where `invoke` authorizes an AGENT for operations,
 // `connectAtResource` links the PERSON's upstream account: POST on the
 // resource's connection collection with a person token, take back a
@@ -1394,9 +1800,13 @@ export async function deleteAtAdmin(cfg: ProxyConfig, l1: L1Entry, path: string)
 // shape; it terminates with `connection_established`.
 
 export interface ConnectArgs {
-  /** Present iff the resource declares `connection.account_description`. */
+  /** Present iff the resource declares `account_description` (top-level or on `connection`). */
   account?: string
-  /** Subset of the declared `connection.scopes[]`; omitted → the resource's defaults. */
+  /**
+   * Subset of the declared `connection.scopes[]`; omitted → the resource's
+   * defaults. Sent as `scopes` to the connection collection, and as the
+   * space-separated `scope` to an account-authorization resource.
+   */
   scopes?: string[]
 }
 
@@ -1438,6 +1848,10 @@ export type ConnectOutcome =
  * POST the connection collection and exchange the resulting token at the PS.
  * Non-blocking: the PS's 202 comes back as `interaction` for the caller to
  * surface; the caller decides how long to wait (`pollConnection`).
+ *
+ * At an account-authorization resource (`usesAccountAuthorization`) the POST
+ * goes to the authorization endpoint instead, and the auth token the PS issues
+ * is held (`connectAccount`).
  */
 export async function connectAtResource(cfg: ProxyConfig, l1: L1Entry, args: ConnectArgs = {}): Promise<ConnectOutcome> {
   if (!l1.connection) return { kind: 'ready', reason: 'no_connection_needed' }
@@ -1446,6 +1860,7 @@ export async function connectAtResource(cfg: ProxyConfig, l1: L1Entry, args: Con
   if (pt.kind === 'interaction') return { kind: 'interaction', interaction: pt.interaction }
   if (pt.kind === 'pending') return { kind: 'still_pending', pollUrl: pt.pollUrl }
   if (pt.kind !== 'token') return { kind: 'error', status: pt.status, body: pt.body }
+  if (usesAccountAuthorization(l1)) return connectAccount(cfg, l1, ps, pt.personToken, args)
 
   const res = await signWith(cfg, { kind: 'person', jwt: pt.personToken })(l1.connection.endpoint, {
     method: 'POST',
@@ -1476,6 +1891,80 @@ export async function connectAtResource(cfg: ProxyConfig, l1: L1Entry, args: Con
   // The PS wants the person: hand the caller the URL (composed from the PS
   // metadata when the header carried only the code). The PS reaches an open
   // wallet tab on its own when it can; either way the caller polls.
+  return { kind: 'interaction', interaction: ex.interaction }
+}
+
+/**
+ * connect_resources at an account-authorization resource:
+ * `POST authorization_endpoint { account?, scope? }`, the resource token to
+ * the PS, and the auth token it issues held for the account.
+ *
+ * An opaque resource (no `account_description`) where the person has exactly
+ * one account connected gets that account named, so the PS can answer from
+ * the authorization on file instead of the person picking it again at the
+ * upstream. An account this agent already holds a live token for, with every
+ * scope asked for, answers `ready` without asking anyone. So does a request
+ * the PS answers at once from its own record (the resource token carried no
+ * `interaction_code`: account connected, scopes held, agent authorized).
+ */
+async function connectAccount(
+  cfg: ProxyConfig,
+  l1: L1Entry,
+  ps: PSMetadata,
+  personToken: string,
+  args: ConnectArgs,
+): Promise<ConnectOutcome> {
+  const missionS256 = cfg.missionS256
+  let rows: ConnectionRow[] | undefined
+  let listed = false
+  const connected = async (): Promise<ConnectionRow[] | undefined> => {
+    if (!listed) {
+      listed = true
+      const got = await listAccountsWith(cfg, l1, personToken).catch(() => undefined)
+      rows = got?.kind === 'rows' ? got.rows : undefined
+    }
+    return rows
+  }
+
+  let account = args.account
+  if (!account && !accountDescriptionOf(l1)) {
+    const known = await connected()
+    if (known?.length === 1) account = known[0]!.account
+  }
+
+  if (account) {
+    const held = await liveToken(cfg, accountKey(l1.issuer, account, missionS256))
+    if (held && isAccountRecord(held)) {
+      const wanted = args.scopes ?? []
+      const known = wanted.length > 0 || listed ? await connected() : undefined
+      const row = known?.find((r) => r.account === account)
+      if ((known === undefined || row !== undefined) && wanted.every((s) => row?.scopes.includes(s))) {
+        cfg.log?.('token.hit', { kind: 'auth', resource: l1.issuer, ...(held.jti ? { jti: held.jti } : {}) })
+        return { kind: 'ready', reason: 'already_connected', account, ...(row?.scopes.length ? { scopes: row.scopes } : {}) }
+      }
+    }
+  }
+
+  const scope = args.scopes?.length ? args.scopes.join(' ') : undefined
+  const authz = await authorizeAccount(cfg, l1, ps, missionS256, { ...(account ? { account } : {}), ...(scope ? { scope } : {}) }, personToken)
+  if (authz.kind === 'interaction') return { kind: 'interaction', interaction: authz.interaction }
+  if (authz.kind === 'pending') return { kind: 'still_pending', pollUrl: authz.pollUrl }
+  if (authz.kind === 'result') return { kind: 'error', status: authz.status, body: authz.body }
+
+  const ex = await exchangeAtPS(cfg, ps, authz.resourceToken, authz.personToken)
+  if (ex.kind === 'token') {
+    const kept = await holdAccountToken(cfg, l1, ex.authToken, { ...(account ? { account } : {}), missionS256, presented: authz.personToken, reason: 'connect' })
+    const named = kept.account ?? account
+    const interacted = claimsOf(authz.resourceToken)?.interaction_code !== undefined
+    return interacted
+      ? { kind: 'connected', ...(named ? { account: named } : {}) }
+      : { kind: 'ready', reason: 'already_connected', ...(named ? { account: named } : {}) }
+  }
+  if (ex.kind === 'pending') return { kind: 'still_pending', pollUrl: ex.pollUrl }
+  if (ex.kind === 'result') {
+    if (ex.status >= 200 && ex.status < 300) return { kind: 'connected', ...(account ? { account } : {}) }
+    return { kind: 'error', status: ex.status, body: ex.body }
+  }
   return { kind: 'interaction', interaction: ex.interaction }
 }
 
@@ -1583,16 +2072,19 @@ export async function adoptSettled(
   return { adopted, ...(authToken ? { authToken } : {}) }
 }
 
-/** `GET {connection.endpoint}` — this person's connections, as the resource believes them. */
+/**
+ * This person's connections, as the resource believes them: `GET
+ * authorization_endpoint` at an account-authorization resource (falling back
+ * to `GET {connection.endpoint}` on 404 / 405), `GET {connection.endpoint}`
+ * otherwise.
+ */
 export async function listConnections(cfg: ProxyConfig, l1: L1Entry): Promise<{ kind: 'rows'; rows: ConnectionRow[] } | { kind: 'error'; status: number; body: unknown }> {
   if (!l1.connection) return { kind: 'rows', rows: [] }
   const ps = await psMetadata(cfg.psUrl)
   const pt = await obtainPersonToken(cfg, ps, l1.issuer, cfg.missionS256)
   if (pt.kind !== 'token') return { kind: 'error', status: pt.kind === 'result' ? pt.status : 202, body: pt.kind === 'result' ? pt.body : { error: 'person_token_interaction' } }
-  const res = await signWith(cfg, { kind: 'person', jwt: pt.personToken })(l1.connection.endpoint, { method: 'GET' })
-  if (!res.ok) return { kind: 'error', status: res.status, body: await safeBody(res) }
-  const body = (await res.json()) as { connections?: ConnectionRow[] }
-  return { kind: 'rows', rows: Array.isArray(body.connections) ? body.connections : [] }
+  const listed = await listAccountsWith(cfg, l1, pt.personToken)
+  return listed.kind === 'rows' ? { kind: 'rows', rows: listed.rows } : listed
 }
 
 export interface DisconnectRow {
@@ -1603,18 +2095,37 @@ export interface DisconnectRow {
   detail?: unknown
 }
 
-/** `DELETE {connection.endpoint}/{account}` for every account the resource lists. */
+/**
+ * Remove every account the resource lists: `DELETE
+ * authorization_endpoint?account=` at an account-authorization resource
+ * (falling back to `DELETE {connection.endpoint}/{account}` on 404 / 405, or
+ * when the listing itself came from the connection collection), `DELETE
+ * {connection.endpoint}/{account}` otherwise.
+ */
 export async function disconnectAll(cfg: ProxyConfig, l1: L1Entry): Promise<DisconnectRow[]> {
-  if (!l1.connection) return []
-  const listed = await listConnections(cfg, l1)
-  const accounts = listed.kind === 'rows' ? listed.rows.map((r) => r.account) : (l1.connections ?? []).map((r) => r.account)
-  if (accounts.length === 0) return []
+  const connection = l1.connection
+  if (!connection) return []
   const ps = await psMetadata(cfg.psUrl)
   const pt = await obtainPersonToken(cfg, ps, l1.issuer, cfg.missionS256)
-  if (pt.kind !== 'token') return accounts.map((account) => ({ account, status: 0, detail: 'no person token' }))
+  if (pt.kind !== 'token') {
+    return (l1.connections ?? []).map((r) => ({ account: r.account, status: 0, detail: 'no person token' }))
+  }
+  const listed = await listAccountsWith(cfg, l1, pt.personToken)
+  const accounts = listed.kind === 'rows' ? listed.rows.map((r) => r.account) : (l1.connections ?? []).map((r) => r.account)
+  if (accounts.length === 0) return []
+  let legacy = !usesAccountAuthorization(l1) || (listed.kind === 'rows' && listed.legacy)
+  const sign = signWith(cfg, { kind: 'person', jwt: pt.personToken })
   const out: DisconnectRow[] = []
   for (const account of accounts) {
-    const res = await signWith(cfg, { kind: 'person', jwt: pt.personToken })(`${l1.connection.endpoint}/${encodeURIComponent(account)}`, { method: 'DELETE' })
+    let res: Response | undefined
+    if (!legacy) {
+      const url = new URL(l1.authorization_endpoint!)
+      url.searchParams.set('account', account)
+      res = await sign(url.toString(), { method: 'DELETE' })
+      if (res.status === 405) legacy = true
+      if (res.status === 404 || res.status === 405) res = undefined
+    }
+    res ??= await sign(`${connection.endpoint}/${encodeURIComponent(account)}`, { method: 'DELETE' })
     const body = (await safeBody(res)) as { upstream?: string; detail?: unknown; action_required?: string }
     out.push({
       account,

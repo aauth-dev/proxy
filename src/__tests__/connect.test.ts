@@ -345,7 +345,30 @@ describe('listConnections / disconnectAll', () => {
 })
 
 describe('N2 — account on the authorize request', () => {
+  // A resource that publishes no `connection`: the R3 path, with the account
+  // beside `r3_operations`. (Until account authorization, 2026-12-14, this ran
+  // against a `connection` resource; those now ask for the account alone —
+  // account-authorization.test.ts.)
   it('sends `account` in the /authorize body when the caller names one', async () => {
+    mockPSWellKnown()
+    mockRouteOperation.mockResolvedValue({
+      adapter: { vocabUri: 'urn:aauth:vocabulary:openapi', operationEntry: (id: string) => ({ operationId: id }) },
+      plan: { kind: 'sync.request', method: 'GET', path: '/x', query: '' },
+      annotations: {},
+      accessMode: 'auth-token',
+    })
+    mockSignedFetch
+      .mockResolvedValueOnce(personTokenResponse())
+      .mockResolvedValueOnce(makeResponse(200, { resource_token: 'rt' }))
+      .mockResolvedValueOnce(makeResponse(200, { auth_token: 'at' }))
+      .mockResolvedValueOnce(makeResponse(200, { ok: true }))
+    const out = await invokeAtResource(config(), l1({ connection: undefined, access_mode: 'auth-token', authorization_endpoint: 'https://res.example/authorize' }), 'x', {}, { account: 'a@b.co' })
+    expect(out).toEqual({ kind: 'result', status: 200, body: { ok: true } })
+    expect(urlOf(1)).toBe('https://res.example/authorize')
+    expect(bodyOf(1)).toMatchObject({ account: 'a@b.co', r3_operations: { operations: [{ operationId: 'x' }] } })
+  })
+
+  it('a resource that publishes `connection` gets the account alone, no r3_operations', async () => {
     mockPSWellKnown()
     mockRouteOperation.mockResolvedValue({
       adapter: { vocabUri: 'urn:aauth:vocabulary:openapi', operationEntry: (id: string) => ({ operationId: id }) },
@@ -361,7 +384,7 @@ describe('N2 — account on the authorize request', () => {
     const out = await invokeAtResource(config(), l1({ access_mode: 'auth-token', authorization_endpoint: 'https://res.example/authorize' }), 'x', {}, { account: 'a@b.co' })
     expect(out).toEqual({ kind: 'result', status: 200, body: { ok: true } })
     expect(urlOf(1)).toBe('https://res.example/authorize')
-    expect(bodyOf(1)).toMatchObject({ account: 'a@b.co', r3_operations: { operations: [{ operationId: 'x' }] } })
+    expect(bodyOf(1)).toEqual({ account: 'a@b.co' })
   })
 })
 

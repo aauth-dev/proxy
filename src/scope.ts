@@ -14,6 +14,11 @@
 // The hook is here so the agent can be smarter later without touching the
 // flow: every read operation on first use, or a set predicted from what this
 // key held before (`lapsed`).
+//
+// Not consulted at a resource that publishes `connection` (account
+// authorization, agent.ts): the agent asks there to act for an account, never
+// declares `r3_operations`, and the upstream enforces the scopes the person
+// granted it.
 
 import type { L1Entry } from './store.js'
 import type { TokenRecord } from './tokens.js'
