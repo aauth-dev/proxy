@@ -330,6 +330,14 @@ function memoryFlights(cfg: ProxyConfig): FlightStore {
   }
 }
 
+// A PS pending that settled with a person token and no auth token: the person
+// token request a first connect makes, not the connection itself.
+function settledPersonTokenOnly(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false
+  const b = body as { person_token?: unknown; auth_token?: unknown }
+  return typeof b.person_token === 'string' && !!b.person_token && !b.auth_token
+}
+
 const sameScopes = (a: string[] | undefined, b: string[] | undefined): boolean =>
   (a ?? []).length === (b ?? []).length && (a ?? []).every((s) => (b ?? []).includes(s))
 
@@ -963,6 +971,34 @@ export async function buildProxyTools(server: McpServer, deps: ProxyDeps): Promi
         const host = entry.resource
         switch (outcome.kind) {
           case 'connected': {
+            // An agent with no person token waits on the PS for one before it
+            // can ask the resource anything: that pending settles with the
+            // person token, not the connection. Keep the token and go on to
+            // the resource (POST to the authorization endpoint or the
+            // connection collection); the item settles on that answer.
+            if (settledPersonTokenOnly(outcome.body)) {
+              await adoptSettled(cfg, entry, outcome)
+              let next: ConnectOutcome
+              try {
+                next = await connectAtResource(cfg, entry, {
+                  ...(item.account ? { account: item.account } : {}),
+                  ...(item.scopes ? { scopes: item.scopes } : {}),
+                })
+              } catch (err) {
+                await inflight.clear(host)
+                row.outcome = 'error'
+                row.detail = (err as Error).message
+                return
+              }
+              // A new URL for the person: the flight moves to it.
+              if (next.kind === 'interaction') {
+                next = { kind: 'still_pending', pollUrl: next.interaction.pollUrl, interaction: next.interaction, advertised: true }
+              }
+              if (next.kind !== 'connected' || !settledPersonTokenOnly(next.body)) {
+                await settle(row, entry, item, next, flight)
+                return
+              }
+            }
             await inflight.clear(host)
             await deps.authPending?.resolve(host)
             await markDone(host, item)

@@ -113,6 +113,8 @@ function world(opts: {
   picks?: string
   ttl?: number
   staleIssued?: number[]
+  /** The first person token request waits on the person (202 + interaction). */
+  personInteraction?: boolean
 } = {}) {
   const calls: Call[] = []
   const stale = new Set<string>()
@@ -122,6 +124,8 @@ function world(opts: {
   let accountTokens = 0
   const accounts = opts.accounts ?? []
   const pending = new Map<string, Record<string, unknown>>()
+  const personPending = new Set<string>()
+  let personAsked = 0
   let n = 0
 
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json(PS_METADATA))
@@ -156,6 +160,12 @@ function world(opts: {
 
     if (url === PS_METADATA.person_token_endpoint) {
       n++
+      personAsked++
+      if (opts.personInteraction && personAsked === 1) {
+        const code = `PS-PT${n}`
+        personPending.add(code)
+        return json({}, 202, { 'aauth-requirement': `requirement=interaction; code="${code}"`, location: `${PS}/pending/${code}` })
+      }
       return json({ person_token: jwt('aa-person+jwt', { jti: `pt${n}`, exp: now() + 3600 }), expires_in: 3600 })
     }
     if (url === AUTHORIZE && method === 'POST') {
@@ -202,6 +212,10 @@ function world(opts: {
         return json({}, 202, { 'aauth-requirement': `requirement=interaction; code="${code}"`, location: `${PS}/pending/${code}` })
       }
       return json({ auth_token: issue(rt, rt.account) })
+    }
+    if (url.startsWith(`${PS}/pending/`) && personPending.has(url.slice(`${PS}/pending/`.length))) {
+      n++
+      return json({ person_token: jwt('aa-person+jwt', { jti: `pt${n}`, exp: now() + 3600 }), expires_in: 3600 })
     }
     if (url.startsWith(`${PS}/pending/`)) {
       const rt = pending.get(url.slice(`${PS}/pending/`.length))!
@@ -609,6 +623,35 @@ describe('the tools at an account-authorization resource', () => {
       expect(invoked).toMatchObject({ status: 200, body: { account: 'a@b.co' } })
       expect(w.to(AUTHORIZE, 'POST')).toHaveLength(1)
       expect(w.calls.filter((c) => c.url.startsWith(`${RES}/v1/`))[0]!.jwt).toBe(held[0]!.value)
+    } finally {
+      await close()
+    }
+  })
+
+  it('connect_resources: a first connect waits on the PS for the person token, then goes on to POST authorize and hands over the account URL', async () => {
+    const w = world({ accounts: [], personInteraction: true })
+    const { client, cfg, close } = await toolsClient(memoryL1([l1()]))
+    try {
+      const args = { items: [{ resource: 'res.example', account: 'a@b.co' }] }
+      const first = await client.callTool({ name: 'connect_resources', arguments: args })
+      expect(textOf(first)).toContain(`${PS}/auth?code=PS-PT`)
+      expect(summaryOf(first).results[0]).toMatchObject({ outcome: 'still_pending' })
+      expect(w.to(AUTHORIZE, 'POST')).toHaveLength(0)
+
+      // The person approves the person token. The repeat call keeps it and
+      // asks the resource for the account: a second URL, not `connected`.
+      const second = await client.callTool({ name: 'connect_resources', arguments: args })
+      expect(w.to(AUTHORIZE, 'POST')).toHaveLength(1)
+      expect(w.to(AUTHORIZE, 'POST')[0]!.body).toEqual({ account: 'a@b.co' })
+      expect(textOf(second)).toContain(`${PS}/auth?code=PS-IC`)
+      expect(summaryOf(second).results[0]).toMatchObject({ outcome: 'still_pending' })
+      expect((await listTokens(cfg)).filter((t) => t.kind === 'person')).toHaveLength(1)
+
+      // The person finishes the account; the auth token is held for it.
+      const third = summaryOf(await client.callTool({ name: 'connect_resources', arguments: args }))
+      expect(third.results[0]).toMatchObject({ outcome: 'connected', account: 'a@b.co' })
+      expect((await listTokens(cfg)).filter((t) => t.kind === 'auth').map((t) => t.account)).toEqual(['a@b.co'])
+      expect(w.to(PS_METADATA.person_token_endpoint)).toHaveLength(1)
     } finally {
       await close()
     }
