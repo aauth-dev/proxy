@@ -11,67 +11,19 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { KnownAccessMode } from './access-mode.js'
+import type { AAuthResource, AccessMode, ConnectionMetadata, ConnectionRow } from '@aauth/agent'
 
-export type { KnownAccessMode } from './access-mode.js'
-
-/**
- * `access_mode` as it arrives from a resource's well-known document.
- *
- * Not a closed union: the value set is an IANA registry (protocol §AAuth Access
- * Mode Value Registry), so an agent must carry unrecognized values intact rather
- * than reject them. `KnownAccessMode` names the ones this build can plan against;
- * anything else is treated as undeclared (see access-mode.ts).
- */
-export type AccessMode = KnownAccessMode | (string & {})
+// The resource shapes the client reads (connection metadata, connection rows,
+// access modes) moved to @aauth/agent (aauth-dev/proxy#40); re-exported here.
+export { accountDescriptionOf } from '@aauth/agent'
+export type { AccessMode, ConnectionMetadata, ConnectionRow, ConnectionScope, KnownAccessMode } from '@aauth/agent'
 
 /**
- * One declared upstream scope on a resource's `connection` object
- * (ONBOARDING-PLAN.md §3.0). Raw upstream vocabulary, not a profile layer:
- * `default: true` marks what a bare connect requests; the description is
- * agent-facing English.
+ * One added resource. Everything the AAuth client reads (`AAuthResource`) plus
+ * what the MCP layer keeps: how it is shown, which vocabularies were picked,
+ * and the metadata cache.
  */
-export interface ConnectionScope {
-  scope: string
-  default?: boolean
-  description?: string
-}
-
-/**
- * The `connection` object from a resource's well-known. Its PRESENCE is the
- * capability signal: this resource fronts an upstream the person must link.
- * `account_description` present ⟺ the agent MUST name an account at connect.
- */
-export interface ConnectionMetadata {
-  endpoint: string
-  upstream_name?: string
-  scopes?: ConnectionScope[]
-  account_description?: string
-}
-
-/**
- * What a connect must name: the resource's `account_description`, top-level or
- * on its `connection` object. Undefined for a resource whose accounts are opaque
- * (the person picks one in the upstream's own UI).
- */
-export function accountDescriptionOf(entry: Pick<L1Entry, 'account_description' | 'connection'>): string | undefined {
-  return entry.account_description ?? entry.connection?.account_description
-}
-
-/**
- * One row of `GET {authorization_endpoint}` (`accounts[]`, its `scope` split)
- * or of the older `GET {connection.endpoint}` — what the resource believes it
- * holds.
- */
-export interface ConnectionRow {
-  account: string
-  account_label?: string
-  scopes: string[]
-  connected_at?: string
-  status?: string
-}
-
-export interface L1Entry {
+export interface L1Entry extends AAuthResource {
   resource: string // canonical host (LLM-facing identifier)
   origin: string // https://{host} or http://{host} for local — what the agent proxy calls
   issuer: string // https://{host} (or http for local) — from well-known
@@ -86,7 +38,7 @@ export interface L1Entry {
   interaction_endpoint?: string
   // The whole `connection` object, when the resource publishes one (N1).
   // Its presence also means the resource takes account authorization when it
-  // publishes an authorization_endpoint (agent.ts usesAccountAuthorization).
+  // publishes an authorization_endpoint (@aauth/agent usesAccountAuthorization).
   connection?: ConnectionMetadata
   // The resource's top-level `account_description` (account authorization,
   // 2026-12-14): accounts are nameable and an authorization request MUST name
