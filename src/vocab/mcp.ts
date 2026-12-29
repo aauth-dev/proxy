@@ -21,6 +21,7 @@
 import { readMcpToolAnnotations } from './annotations.js'
 import type { OperationAnnotations } from './annotations.js'
 import type { InvocationPlan, InvokeArgs, OpDetail, OpSummary, VocabAdapter } from './types.js'
+import { jsonRpcFromSse } from '@aauth/agent'
 
 export const MCP_VOCABULARY = 'urn:aauth:vocabulary:mcp'
 
@@ -60,56 +61,9 @@ interface JsonRpcMessage {
   error?: { code?: number; message?: string; data?: unknown }
 }
 
-/**
- * Pull the JSON messages out of a `text/event-stream` body. Each event's `data:`
- * lines are joined with newlines (per the SSE format) and parsed; events whose
- * data is not JSON are skipped.
- */
-export function parseSseMessages(text: string): unknown[] {
-  const out: unknown[] = []
-  let data: string[] = []
-  const flush = () => {
-    if (data.length === 0) return
-    try {
-      out.push(JSON.parse(data.join('\n')))
-    } catch {
-      /* not JSON */
-    }
-    data = []
-  }
-  for (const raw of text.split(/\r\n|\r|\n/)) {
-    if (raw === '') {
-      flush()
-      continue
-    }
-    if (raw.startsWith(':')) continue
-    const colon = raw.indexOf(':')
-    const field = colon === -1 ? raw : raw.slice(0, colon)
-    if (field !== 'data') continue
-    let value = colon === -1 ? '' : raw.slice(colon + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
-    data.push(value)
-  }
-  flush()
-  return out
-}
-
-/**
- * The JSON-RPC response in an SSE body: the message answering `id` when one is
- * given, else the last message carrying `result` or `error`, else the last
- * message. A server may send notifications on the stream ahead of the response.
- */
-export function jsonRpcFromSse(text: string, id?: string | number): unknown {
-  const messages = parseSseMessages(text) as JsonRpcMessage[]
-  if (messages.length === 0) return undefined
-  const isResponse = (m: JsonRpcMessage) => !!m && typeof m === 'object' && ('result' in m || 'error' in m)
-  if (id !== undefined) {
-    const match = messages.find((m) => isResponse(m) && m.id === id)
-    if (match) return match
-  }
-  for (let i = messages.length - 1; i >= 0; i--) if (isResponse(messages[i])) return messages[i]
-  return messages[messages.length - 1]
-}
+// SSE framing moved to @aauth/agent with the client's response decoding
+// (aauth-dev/proxy#40).
+export { jsonRpcFromSse, parseSseMessages } from '@aauth/agent'
 
 function isSse(res: Response): boolean {
   return (res.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')

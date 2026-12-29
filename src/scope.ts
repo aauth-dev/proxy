@@ -20,36 +20,23 @@
 // declares `r3_operations`, and the upstream enforces the scopes the person
 // granted it.
 
+import { minimalScope as clientMinimalScope } from '@aauth/agent'
+import type { ScopeRequest as ClientScopeRequest } from '@aauth/agent'
 import type { L1Entry } from './store.js'
-import type { TokenRecord } from './tokens.js'
 import type { OpSummary } from './vocab/types.js'
 
-export interface ScopeRequest {
+// The policy hook itself lives in @aauth/agent (aauth-dev/proxy#40). Here it
+// is typed for this package's hosts: the resource is the L1 entry, and the
+// operations are the vocabulary adapters' summaries.
+
+export interface ScopeRequest extends Omit<ClientScopeRequest, 'resource' | 'operations'> {
   resource: L1Entry
-  /** The vocabulary the operation is named in (`r3_operations.vocabulary`). */
-  vocabulary: string
-  /** The operation being invoked, and its entry in the vocabulary's shape. */
-  opId: string
-  operation: Record<string, string>
-  /**
-   * initial — no live token is held for this key, and none lapsed while in use.
-   * grow    — the held token does not grant this operation.
-   * refresh — the token this key held lapsed while in use (tokens.ts
-   *           `wasInUse`); it is renewed with everything it granted.
-   */
-  reason: 'initial' | 'grow' | 'refresh'
-  /** On `grow`: the live token being grown. */
-  held?: TokenRecord
-  /** On `initial` and `refresh`: the expired token this key last held, if the store still has it. */
-  lapsed?: TokenRecord
   /** The resource's operations with their effective access modes. Fetched only when called. */
   operations(): Promise<OpSummary[]>
-  /** The entry naming `opId` in this vocabulary. */
-  entryFor(opId: string): Record<string, string>
 }
 
 /** Operations to declare beyond the ones the agent needs. May return the needed ones too; duplicates are removed. */
 export type ScopePolicy = (req: ScopeRequest) => Array<Record<string, string>> | Promise<Array<Record<string, string>>>
 
 /** The default: nothing beyond what the call needs. */
-export const minimalScope: ScopePolicy = (req) => [req.operation]
+export const minimalScope: ScopePolicy = clientMinimalScope

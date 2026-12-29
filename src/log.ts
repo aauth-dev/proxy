@@ -88,49 +88,13 @@
 // is indistinguishable from any other 400 (prod, 2026-09-15). `detail` and
 // the like stay out — they can echo what was submitted.
 
-import { loggedHttpsigFetch, type CallLogHost, type HttpsigFetchLike } from '@aauth/call-log'
-import { decodeJwtPayload } from './jwt.js'
+import type { ClientLog, ClientLogFields } from '@aauth/agent'
 
-export type ProxyLogFields = Record<string, unknown>
-export type ProxyLog = (event: string, fields: ProxyLogFields) => void
-
-const originOf = (url: string): string | undefined => {
-  try {
-    return new URL(url).origin
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * A signed fetch for a request to `url` that writes its `aauth.call` record
- * to the sink. Without a sink it is `signedFetch` itself. `to_role` is `ps`
- * for the Person Server's origin and `resource` otherwise: the agent calls
- * nothing else (the registry is a resource).
- */
-export function callLogged<F>(
-  signedFetch: F,
-  cfg: { log?: ProxyLog; waitUntil?: (p: Promise<unknown>) => void; agentToken: string; psUrl: string },
-  url: string,
-): F {
-  const log = cfg.log
-  if (!log) return signedFetch
-  let agent: string | undefined
-  try {
-    const sub = decodeJwtPayload(cfg.agentToken).sub
-    if (typeof sub === 'string') agent = sub
-  } catch {
-    /* an unreadable agent token names no agent */
-  }
-  const host: CallLogHost = {
-    origin: agent ?? 'agent',
-    role: 'agent',
-    log: (record) => log('aauth.call', record as unknown as ProxyLogFields),
-    defer: cfg.waitUntil,
-  }
-  const to_role = originOf(url) !== undefined && originOf(url) === originOf(cfg.psUrl) ? 'ps' : 'resource'
-  return loggedHttpsigFetch(signedFetch as unknown as HttpsigFetchLike, host, { to_role, agent }) as unknown as F
-}
+// The aauth.call and token.* events come from the client (@aauth/agent,
+// aauth-dev/proxy#40), through the same sink.
+export { callLogged } from '@aauth/agent'
+export type ProxyLogFields = ClientLogFields
+export type ProxyLog = ClientLog
 
 /** origin + pathname only — a query string can carry the person's data. */
 export function logUrl(url: string): string {
